@@ -32,6 +32,9 @@
  * asks the user to reopen the project, which is the one thing that fetches a
  * new bundle.
  *
+ * Its third job: window.location for a bundle Expo Go runs from a file, where
+ * Expo's own polyfill has no origin to give it (see the comment at that code).
+ *
  * The bundle URL comes from SourceCode.getConstants() (on the new architecture
  * NativeModules.SourceCode.scriptURL is undefined), or from the manifest when
  * Expo Go launched the bundle from its own cache and the script is a file.
@@ -64,7 +67,8 @@ export const NATIVE_DEV_CLIENT_SOURCE = `/* rnrun native dev client */
   var src;
   try { src = SourceCode.getConstants().scriptURL; } catch (e) {}
   if (typeof src !== "string") src = SourceCode && SourceCode.scriptURL;
-  if (!/^https?:/.test(typeof src === "string" ? src : "") && typeof launch.url === "string") src = launch.url;
+  var overHttp = /^https?:/.test(typeof src === "string" ? src : "");
+  if (!overHttp && typeof launch.url === "string") src = launch.url;
   if (typeof src !== "string") return;
   var m = /[?&]rnrunClient=([^&#]+)/.exec(src);
   if (!m) return;
@@ -74,6 +78,40 @@ export const NATIVE_DEV_CLIENT_SOURCE = `/* rnrun native dev client */
   // expo/dom finds its pages from SourceCode.scriptURL, which in anonymous mode is a
   // file in Expo Go's cache, so it would fall back to localhost:8081.
   g.__rnrunDevServerOrigin = origin;
+
+  // window.location, when Expo won't set it. @expo/metro-runtime points it at the bundle's
+  // origin, but only for a bundle loaded over HTTP; run from a file in Expo Go's cache
+  // (anonymous mode) it stays undefined, and code that reads it crashes on the phone:
+  // expo-router's sitemap screen does window.location.origin ("Cannot read property 'origin'
+  // of undefined", two projects on 2026-12-01). Same value Expo gives a bundle served over
+  // HTTP, set before the app's entry so Expo's own install sees it and steps aside. An app
+  // that opted out (extra.router.origin === false) keeps it off. Plain object, no URL: this
+  // runs before Expo installs its URL.
+  if (!overHttp && !g.location) {
+    try {
+      var appConfig = manifest && manifest.extra && manifest.extra.expoClient;
+      var router = appConfig && appConfig.extra && appConfig.extra.router;
+      if (!router || router.origin !== false) {
+        var parts = /^(https?:)\\/\\/(([^:\\/?#]+)(?::(\\d+))?)$/.exec(origin);
+        if (parts) {
+          var href = origin + "/";
+          g.location = {
+            href: href,
+            origin: origin,
+            protocol: parts[1],
+            host: parts[2],
+            hostname: parts[3],
+            port: parts[4] || "",
+            pathname: "/",
+            search: "",
+            hash: "",
+            reload: function () { try { RN.DevSettings.reload(); } catch (e) {} },
+            toString: function () { return href; }
+          };
+        }
+      }
+    } catch (e) {}
+  }
 
   // Bundled images in anonymous mode. expo-asset turns a dev-server asset (httpServerLocation
   // "/assets/...") into a URL on this server only when the manifest carries expoGo.developer,
