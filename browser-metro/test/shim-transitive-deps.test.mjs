@@ -17,7 +17,7 @@ function makeBundler(vfs, requested) {
   const fakeFetch = async (url, init) => {
     requested.push(String(url));
     if (String(url).includes("/bundle-deps")) return new Response("// Not found", { status: 404 });
-    return new Response("// Bundled: x\nmodule.exports = {};", {
+    return new Response('// Bundled: x\nmodule.exports = {};\nif (typeof __module !== "undefined") { module.exports = __module; }\n', {
       status: 200,
       headers: { "content-type": "application/javascript" },
     });
