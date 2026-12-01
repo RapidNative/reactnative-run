@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
+import { incompleteBodyReason, INCOMPLETE_RESPONSE_HEADER } from "browser-metro";
 
 /**
  * Disk-cached fetch for package-server responses. Cuts warm native startup
@@ -69,6 +70,29 @@ interface Meta {
   cacheClass: CacheClass;
 }
 
+/**
+ * Why a 200 body is not a whole package-server response, or null. A proxy or
+ * CDN in front of the package server can hand over a body that stops part way
+ * with a 200 and no error (a cached cut-off copy; a compressed stream that
+ * ends early decodes without throwing). Storing it as "immutable" kept one
+ * project's Android bundle uncompilable on every rebuild. Only the two ends
+ * are decoded: a dependency bundle is 30-60MB.
+ */
+function cutOffReason(body: Buffer): string | null {
+  return incompleteBodyReason(body.subarray(0, 64).toString("utf8"), body.subarray(-1024).toString("utf8"));
+}
+
+/** What the caller gets instead of a cut-off 200: a gateway error, which the
+ *  bundler already treats as "not the real answer" (it POSTs or polls for a
+ *  dependency bundle, and fails a single package by name). Never cached. */
+function cutOffResponse(url: string, reason: string, received: number): Response {
+  console.warn(`[pkg-cache] not caching ${url}: ${reason} (${received} bytes received)`);
+  return new Response(`// Incomplete response from the package server: ${reason}\n`, {
+    status: 502,
+    headers: { "content-type": "application/javascript; charset=utf-8", [INCOMPLETE_RESPONSE_HEADER]: reason },
+  });
+}
+
 function readEntry(key: string, dir = CACHE_DIR): { meta: Meta; body: Buffer } | null {
   const bodyFile = path.join(dir, key + ".body");
   const metaFile = path.join(dir, key + ".meta.json");
@@ -78,7 +102,10 @@ function readEntry(key: string, dir = CACHE_DIR): { meta: Meta; body: Buffer } |
     const age = Date.now() - (meta.savedAt || 0);
     if (meta.status !== 200 && age > TTL_NEGATIVE_MS) return null;
     if (meta.status === 200 && meta.cacheClass === "versionless" && age > TTL_VERSIONLESS_MS) return null;
-    return { meta, body: fs.readFileSync(bodyFile) };
+    const body = fs.readFileSync(bodyFile);
+    // An entry stored cut off before this check existed is not an entry.
+    if (meta.status === 200 && cutOffReason(body)) return null;
+    return { meta, body };
   } catch {
     return null;
   }
@@ -177,6 +204,8 @@ export function createCachedFetch(stats?: CachedFetchStats): typeof fetch {
         const res = await fetch(url, init);
         if (res.status === 200) {
           const buf = Buffer.from(await res.arrayBuffer());
+          const cut = cutOffReason(buf);
+          if (cut) return cutOffResponse(getUrl, cut, buf.length);
           writeEntry(key, { url: getUrl, status: 200, headers: keptHeaders(res), savedAt: Date.now(), cacheClass: "immutable" }, buf);
           if (stats) stats.misses++;
           if (debug) console.warn(`[pkg-cache] STORE (post) ${getUrl} (${buf.length}B)`);
@@ -204,6 +233,11 @@ export function createCachedFetch(stats?: CachedFetchStats): typeof fetch {
 
     const res = await fetch(url, init);
     const buf = Buffer.from(await res.arrayBuffer());
+    const cut = res.status === 200 ? cutOffReason(buf) : null;
+    if (cut) {
+      if (stats) stats.misses++;
+      return cutOffResponse(url, cut, buf.length);
+    }
     if (res.status === 200 || (res.status >= 500 && url.includes("/pkg/"))) {
       writeEntry(key, { url, status: res.status, headers: keptHeaders(res), savedAt: Date.now(), cacheClass }, buf);
       if (debug) console.warn(`[pkg-cache] STORE (${res.status}) ${url} (${buf.length}B)`);
@@ -273,6 +307,8 @@ export async function fillSharedCache(
       const res = await fetch(url);
       const body = Buffer.from(await res.arrayBuffer());
       if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
+      const cut = cutOffReason(body);
+      if (cut) throw new Error(cut);
       const meta: Meta = { url, status: 200, headers: keptHeaders(res), savedAt: Date.now(), cacheClass: "immutable" };
       // Body first: readEntry wants both files, so the entry appears only
       // once the meta lands.

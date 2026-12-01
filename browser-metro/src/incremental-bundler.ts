@@ -12,7 +12,7 @@ import {
   inlineSourceMap,
   shiftSourceMapOrigLines,
 } from "./source-map.js";
-import { findRequires, rewriteRequires, lowerDynamicImports, hashString, buildBundlePreamble, parseExternalsFromBody, hashDeps, parseDepBundle, collectUsedSubpaths, rnCoreVersionFor, reactDomVersionFor, expoSdkVersionFor, INITIALIZE_CORE_SUBPATH, NATIVE_POLYFILL_SUBPATHS, nativePostCoreSubpaths, NATIVE_DEPS_VERSION, jsonModule } from "./utils.js";
+import { findRequires, rewriteRequires, lowerDynamicImports, hashString, buildBundlePreamble, parseExternalsFromBody, hashDeps, readDepBundle, incompleteBodyReason, INCOMPLETE_RESPONSE_HEADER, IncompletePackageError, collectUsedSubpaths, rnCoreVersionFor, reactDomVersionFor, expoSdkVersionFor, INITIALIZE_CORE_SUBPATH, NATIVE_POLYFILL_SUBPATHS, nativePostCoreSubpaths, NATIVE_DEPS_VERSION, jsonModule } from "./utils.js";
 import { formatTransformError } from "./transform-error.js";
 import type {
   BundlerConfig,
@@ -468,8 +468,9 @@ export class IncrementalBundler {
         delay = Math.min(delay * 2, 15000);
         try {
           const poll = await doFetch(`${baseUrl}/bundle-deps/${hash}`);
-          if (poll.ok) {
-            const { manifest, packages } = parseDepBundle(await poll.text());
+          const polled = poll.ok ? await readDepBundle(poll) : null;
+          if (polled) {
+            const { manifest, packages } = polled;
             this.prefetchedPackages = packages;
             this.prefetchedManifest = manifest;
             log?.(`Dependency bundle ready (${Object.keys(packages).length} packages, ${secs()}s)`);
@@ -537,8 +538,11 @@ export class IncrementalBundler {
 
     try {
       const getRes = await doFetch(`${baseUrl}/bundle-deps/${hash}`);
-      if (getRes.ok) {
-        const { manifest, packages } = parseDepBundle(await getRes.text());
+      // A cut-off 200 is treated like a miss: the POST below is not served from
+      // any cache in front of the package server, so it brings the whole bundle.
+      const got = getRes.ok ? await readDepBundle(getRes) : null;
+      if (got) {
+        const { manifest, packages } = got;
         this.prefetchedPackages = packages;
         this.prefetchedManifest = manifest;
         return;
@@ -555,8 +559,9 @@ export class IncrementalBundler {
           ...(platform ? { platform } : {}),
         }),
       });
-      if (postRes.ok) {
-        const { manifest, packages } = parseDepBundle(await postRes.text());
+      const built = postRes.ok ? await readDepBundle(postRes) : null;
+      if (built) {
+        const { manifest, packages } = built;
         this.prefetchedPackages = packages;
         this.prefetchedManifest = manifest;
         log?.(`Dependency bundle ready (${Object.keys(packages).length} packages, ${secs()}s)`);
@@ -568,7 +573,7 @@ export class IncrementalBundler {
         );
         if (await pollForBuild(pollBudgetMs)) return;
       }
-      warnFallback(`HTTP ${postRes.status}`);
+      warnFallback(postRes.ok ? "the response was cut off" : `HTTP ${postRes.status}`);
     } catch (err) {
       // A thrown fetch error after a long wait is also "unknown": the request
       // died in transit while the server may well still be building.
@@ -615,10 +620,16 @@ export class IncrementalBundler {
       (nativePlat ? "?platform=" + nativePlat + "&nv=" + NATIVE_DEPS_VERSION : "");
     const res = await (this.config.server.fetch ?? fetch)(url);
     if (!res.ok) {
+      const incomplete = res.headers.get(INCOMPLETE_RESPONSE_HEADER);
+      if (incomplete) throw new IncompletePackageError(specifier, incomplete);
       const body = await res.text().catch(() => "");
       throw new Error("Failed to fetch package '" + specifier + "' (HTTP " + res.status + ")" + (body ? ": " + body.slice(0, 200) : ""));
     }
     const raw = await res.text();
+    // Never bundle part of a package: the device would be handed a bundle that
+    // does not compile, and it would be cached. See incompleteBodyReason.
+    const cut = incompleteBodyReason(raw);
+    if (cut) throw new IncompletePackageError(specifier, cut + " (" + raw.length + " characters received)");
     const externals = parseExternalsFromBody(raw);
     // Lower dynamic `import("x")` left behind by esbuild for externalized
     // specifiers — these otherwise hit the browser's native module loader
@@ -866,6 +877,9 @@ export class IncrementalBundler {
           try {
             return await this.fetchPackage(specifier);
           } catch (err) {
+            // A package that arrived cut off is not "unbundlable": stubbing it
+            // would hide a transport fault behind a missing module.
+            if (err instanceof IncompletePackageError) throw err;
             // Metro leniency for TRANSITIVE deps on native: chunks sometimes
             // carry requires of Node-side tooling (nativewind's preset pulls
             // metro-config) that can never bundle for a device. Stub those

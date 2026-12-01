@@ -9,7 +9,7 @@ import {
 } from "./source-map.js";
 import { BundlerConfig, BundlerPlugin, ModuleMap } from "./types.js";
 import { formatTransformError } from "./transform-error.js";
-import { findRequires, rewriteRequires, lowerDynamicImports, buildBundlePreamble, parseExternalsFromBody, hashDeps, parseDepBundle, collectUsedSubpaths, rnCoreVersionFor, reactDomVersionFor, expoSdkVersionFor, INITIALIZE_CORE_SUBPATH, jsonModule } from "./utils.js";
+import { findRequires, rewriteRequires, lowerDynamicImports, buildBundlePreamble, parseExternalsFromBody, hashDeps, readDepBundle, incompleteBodyReason, INCOMPLETE_RESPONSE_HEADER, IncompletePackageError, collectUsedSubpaths, rnCoreVersionFor, reactDomVersionFor, expoSdkVersionFor, INITIALIZE_CORE_SUBPATH, jsonModule } from "./utils.js";
 
 export class Bundler {
   private fs: VirtualFS;
@@ -91,8 +91,9 @@ export class Bundler {
         delay = Math.min(delay * 2, 15000);
         try {
           const poll = await doFetch(`${baseUrl}/bundle-deps/${hash}`);
-          if (poll.ok) {
-            const { packages } = parseDepBundle(await poll.text());
+          const polled = poll.ok ? await readDepBundle(poll) : null;
+          if (polled) {
+            const { packages } = polled;
             this.prefetchedPackages = packages;
             return true;
           }
@@ -111,8 +112,9 @@ export class Bundler {
     try {
       // Try GET first (CDN cacheable)
       const getRes = await doFetch(`${baseUrl}/bundle-deps/${hash}`);
-      if (getRes.ok) {
-        const { packages } = parseDepBundle(await getRes.text());
+      const got = getRes.ok ? await readDepBundle(getRes) : null;
+      if (got) {
+        const { packages } = got;
         this.prefetchedPackages = packages;
         return;
       }
@@ -128,8 +130,9 @@ export class Bundler {
           ...(platform ? { platform } : {}),
         }),
       });
-      if (postRes.ok) {
-        const { packages } = parseDepBundle(await postRes.text());
+      const built = postRes.ok ? await readDepBundle(postRes) : null;
+      if (built) {
+        const { packages } = built;
         this.prefetchedPackages = packages;
         return;
       }
@@ -341,10 +344,15 @@ export class Bundler {
       (nativePlat ? "?platform=" + nativePlat : "");
     const res = await (this.config.server.fetch ?? fetch)(url);
     if (!res.ok) {
+      const incomplete = res.headers.get(INCOMPLETE_RESPONSE_HEADER);
+      if (incomplete) throw new IncompletePackageError(specifier, incomplete);
       const body = await res.text().catch(() => "");
       throw new Error("Failed to fetch package '" + specifier + "' (HTTP " + res.status + ")" + (body ? ": " + body.slice(0, 200) : ""));
     }
     const raw = await res.text();
+    // Never bundle part of a package (see incompleteBodyReason).
+    const cut = incompleteBodyReason(raw);
+    if (cut) throw new IncompletePackageError(specifier, cut + " (" + raw.length + " characters received)");
     const externals = parseExternalsFromBody(raw);
     // Lower dynamic `import("x")` left behind by esbuild for externalized
     // specifiers — these otherwise hit the browser's native module loader

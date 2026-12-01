@@ -569,6 +569,62 @@ export function collectUsedSubpaths(
   return [...found];
 }
 
+/** The last line the package server writes after every bundled package (`/pkg` bodies and
+ *  each real chunk of a dependency bundle). */
+const PACKAGE_LAST_LINE = 'if (typeof __module !== "undefined") { module.exports = __module; }';
+
+/**
+ * Why a 200 body from the package server is not whole, or null when it is (or when the body is
+ * in a format this cannot judge, such as a stub).
+ *
+ * A response can arrive cut off and still look like a success: a caching proxy that talks
+ * HTTP/1.0 upstream stores whatever came before the connection dropped, and `fetch` decodes a
+ * compressed stream that ends early without an error. The status is 200 and nothing throws, so
+ * the only evidence is the body. Both formats the server writes end in a fixed line, and a cut
+ * always keeps the head and loses the tail:
+ *
+ *  - `/pkg`: starts `// Bundled: <spec>`, ends with the `module.exports = __module` line.
+ *  - `/bundle-deps`: starts `// @dep-bundle <hash>`, ends with a `// @dep-end <name>` line.
+ *
+ * In production a dependency bundle cut to 258KB of 32MB parsed as 16 of its 120 packages with
+ * no warning, every other package was fetched singly, and one of those was cut too: the device
+ * got a bundle that did not compile ("')' expected"), cached for good.
+ *
+ * `tail` lets a caller holding a large buffer pass only its two ends.
+ */
+export function incompleteBodyReason(head: string, tail: string = head): string | null {
+  const end = tail.slice(-600).trimEnd();
+  if (head.startsWith("// Bundled: ")) {
+    return end.endsWith(PACKAGE_LAST_LINE) ? null : "the package is cut off before its last line";
+  }
+  if (head.startsWith("// @dep-bundle ")) {
+    return /(?:^|\n)\/\/ @dep-end [^\n]+$/.test(end) ? null : "the dependency bundle is cut off before its last // @dep-end line";
+  }
+  return null;
+}
+
+/** Response header a caching `fetch` sets on the error it returns in place of a cut-off 200. */
+export const INCOMPLETE_RESPONSE_HEADER = "x-incomplete-response";
+
+/** A package that arrived cut off. Never stubbed: the next build must ask again. */
+export class IncompletePackageError extends Error {
+  constructor(specifier: string, reason: string) {
+    super("Failed to fetch package '" + specifier + "': " + reason + "; refusing to bundle part of a package");
+    this.name = "IncompletePackageError";
+  }
+}
+
+/** Read a 200 `/bundle-deps` response; null (with a warning) when the body is cut off. */
+export async function readDepBundle(res: Response): Promise<{ manifest: Record<string, string>; packages: Record<string, string> } | null> {
+  const code = await res.text();
+  const reason = incompleteBodyReason(code);
+  if (reason) {
+    console.warn(`[prefetch] ignoring a dependency bundle answered with HTTP ${res.status}: ${reason} (${code.length} characters received)`);
+    return null;
+  }
+  return parseDepBundle(code);
+}
+
 /** Parse a dep bundle response into individual package code chunks.
  *  Format: `// @dep-start <name>\n..code..\n// @dep-end <name>` */
 export function parseDepBundle(code: string): { manifest: Record<string, string>; packages: Record<string, string> } {
