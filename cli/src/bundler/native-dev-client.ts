@@ -120,8 +120,9 @@ export const NATIVE_DEV_CLIENT_SOURCE = `/* rnrun native dev client */
   // image rendered blank on iOS (a hosted preview's logo, 2026-11-06). An absolute
   // httpServerLocation is used as-is, so asset modules registered from here on get this
   // server's origin. Android never goes anonymous and is untouched. The patch goes on
-  // react-native's AssetRegistry (the app may not declare @react-native/assets-registry, and
-  // that module reads registerAsset from here when the first asset module loads, after us).
+  // react-native's AssetRegistry: asset modules require @react-native/assets-registry/registry,
+  // which rnrun overrides to read and write this same registry (asset-registry.ts), so every
+  // asset passes through here whichever copy of that package the package server sent.
   if (anonymous) {
     try {
       var registry = RN.AssetRegistry;
