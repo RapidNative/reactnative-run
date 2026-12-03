@@ -18,6 +18,7 @@ import {
 } from "browser-metro";
 import { randomUUID } from "node:crypto";
 import { createHermesLoweringPlugin } from "./hermes-lowering.js";
+import { singleAssetRegistryPlugin } from "./asset-registry.js";
 import { compileNativewindCss } from "../project/nativewind.js";
 import { bundleCacheKey, readCachedBundle, readCachedBundleMeta, writeCachedBundle } from "./bundle-cache.js";
 import { HISTORY_LIMIT, mergeHistory, type HistoryEntry } from "./catch-up.js";
@@ -286,6 +287,8 @@ export class BundlerSession {
         plugins: [
           ...(hasReact ? [injectReactPlugin] : []),
           ...(this.options.nativewind ? [nativewindGlobalJsxPlugin] : []),
+          // Asset modules and react-native read one registry (asset-registry.ts).
+          singleAssetRegistryPlugin,
           // "use dom" modules become WebView proxies (before sucrase sees them).
           createUseDomNativePlugin(),
           createHermesLoweringPlugin({ workletsPluginPath: this.options.workletsPluginPath }),
