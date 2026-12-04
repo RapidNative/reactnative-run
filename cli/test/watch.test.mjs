@@ -122,3 +122,39 @@ test('diffPending pulls nothing for imports that resolve, packages, or files mis
   assert.deepEqual(result.changes.map((c) => c.path), ['/a.tsx']);
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('diffPending pulls in an image the batch requires from a new folder the watcher never reported', () => {
+  // The watcher reports files in a NEW folder late (or, under gVisor, not at all). A screen saved
+  // after the images were uploaded into a new assets/photos/ folder required them, the images
+  // never reached the VFS, and every require failed with "The asset file is missing from the
+  // project" until the server restarted.
+  const dir = tempDir();
+  fs.mkdirSync(path.join(dir, 'app'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'assets', 'photos'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'assets', 'photos', 'calm.jpg'), 'jpg-bytes');
+  fs.writeFileSync(path.join(dir, 'assets', 'photos', 'unused.jpg'), 'jpg-bytes');
+  fs.writeFileSync(
+    path.join(dir, 'app', 'index.tsx'),
+    "const a = require('../assets/photos/calm.jpg');\nimport b from '@/assets/photos/missing.png';\nexport default () => a;\n"
+  );
+
+  const vfs = new Set(['/app/index.tsx']);
+  const result = diffPending(dir, new Set(['/app/index.tsx']), (p) => vfs.has(p));
+
+  // The required image comes in as an asset change (the server gives it a VFS entry and streams
+  // its bytes from disk), never as a text change.
+  assert.deepEqual(result.assetChanges, ['/assets/photos/calm.jpg']);
+  assert.equal(result.changes.some((c) => c.path.startsWith('/assets/')), false);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('diffPending does not re-pull an image the VFS already has', () => {
+  const dir = tempDir();
+  fs.mkdirSync(path.join(dir, 'assets'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'assets', 'logo.png'), 'png');
+  fs.writeFileSync(path.join(dir, 'a.tsx'), "export const l = require('./assets/logo.png');\n");
+  const vfs = new Set(['/a.tsx', '/assets/logo.png']);
+  const result = diffPending(dir, new Set(['/a.tsx']), (p) => vfs.has(p));
+  assert.deepEqual(result.assetChanges, []);
+  fs.rmSync(dir, { recursive: true, force: true });
+});

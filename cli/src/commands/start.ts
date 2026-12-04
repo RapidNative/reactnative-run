@@ -334,7 +334,12 @@ export async function startCommand(options: StartOptions): Promise<void> {
             structural = true;
           }
         }
-        if (structural && changes.length === 0) {
+        // A NEW asset re-initializes even when code changed in the same batch: the
+        // native sessions keep their own file list and image sizes (assetMeta), so
+        // an incremental build left the screen that requires it failing on the phone
+        // with "The asset file is missing from the project". The rescan reads the
+        // batch's code changes from disk too.
+        if (structural) {
           await reinit();
           return;
         }
