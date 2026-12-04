@@ -129,7 +129,32 @@ export const NATIVE_DEV_CLIENT_SOURCE = `/* rnrun native dev client */
       var register = registry && registry.registerAsset;
       if (typeof register === "function" && !registry.__rnrunAbsoluteAssets) {
         registry.__rnrunAbsoluteAssets = true;
+        // React Native's own resolver (<Image source={require(...)}>) builds
+        // serverUrl + httpServerLocation, so an absolute location came out with the
+        // origin twice and 404'd: every bundled image was blank on an iPhone preview of
+        // an app that never loads expo-asset (2026-12-04). This transformer gives React
+        // Native the same one-origin URL. expo-asset, when an app loads it, replaces
+        // every transformer with its own, which already uses an absolute location
+        // as-is. Added on the first asset, when react-native is fully up.
+        var addTransformer = function () {
+          try {
+            var ras = RN.Image && RN.Image.resolveAssetSource;
+            var add = ras && (ras.addCustomSourceTransformer || ras.setCustomSourceTransformer);
+            if (typeof add !== "function" || ras.__rnrunAbsoluteUri) return;
+            ras.__rnrunAbsoluteUri = true;
+            add.call(ras, function (resolver) {
+              var a = resolver && resolver.asset;
+              var at = a && a.httpServerLocation;
+              if (typeof at !== "string" || !/^https?:\\/\\//.test(at)) return null;
+              var scale = typeof ras.pickScale === "function" && RN.PixelRatio ? ras.pickScale(a.scales, RN.PixelRatio.get()) : 1;
+              var suffix = scale === 1 ? "" : "@" + scale + "x";
+              var os = RN.Platform && RN.Platform.OS ? RN.Platform.OS : "ios";
+              return resolver.fromSource(at + "/" + a.name + suffix + "." + a.type + "?platform=" + os + "&hash=" + a.hash);
+            });
+          } catch (e) {}
+        };
         registry.registerAsset = function (asset) {
+          addTransformer();
           var loc = asset && asset.httpServerLocation;
           if (typeof loc === "string" && loc.charAt(0) === "/") {
             var copy = {};
