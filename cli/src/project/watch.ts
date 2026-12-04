@@ -53,7 +53,7 @@ export function diffPending(
     }
   }
 
-  pullMissingImports(rootDir, changes, vfsHas);
+  pullMissingImports(rootDir, changes, vfsHas, assetChanges);
   return { changes, needsReinit, assetChanges };
 }
 
@@ -82,13 +82,19 @@ function candidatePaths(fromVfsPath: string, spec: string): string[] {
  * customer saw it for 30 minutes (2026-11-03) after the agent wrote a provider into a new
  * src/i18n/ folder. The disk is the truth; read the import from it now. Recursive: the pulled file's
  * own new imports come too.
+ *
+ * Images and other assets come the same way, into `assetsOut` rather than as text changes (the
+ * server gives each a VFS entry and streams its bytes from disk). Photos uploaded into a new
+ * assets/photos/ folder were never reported, so every screen that required them failed with "The
+ * asset file is missing from the project" and the preview went blank (2026-12-03).
  */
 export function pullMissingImports(
   rootDir: string,
   changes: ContentChange[],
-  vfsHas: (p: string) => boolean
+  vfsHas: (p: string) => boolean,
+  assetsOut: string[] = []
 ): void {
-  const inBatch = new Set(changes.filter((c) => c.type !== "delete").map((c) => c.path));
+  const inBatch = new Set([...changes.filter((c) => c.type !== "delete").map((c) => c.path), ...assetsOut]);
   const queue = changes.filter((c) => c.type !== "delete" && SOURCE_RE.test(c.path)) as Array<ContentChange & { content: string }>;
   while (queue.length) {
     const change = queue.shift()!;
@@ -97,7 +103,17 @@ export function pullMissingImports(
       const candidates = candidatePaths(change.path, m[1]);
       if (!candidates.length || candidates.some((c) => inBatch.has(c) || vfsHas(c))) continue;
       for (const vfsPath of candidates) {
-        if (shouldSkip(vfsPath) || isAssetPath(vfsPath)) continue;
+        if (shouldSkip(vfsPath)) continue;
+        if (isAssetPath(vfsPath)) {
+          try {
+            if (!fs.statSync(path.join(rootDir, vfsPath.slice(1))).isFile()) continue;
+          } catch {
+            continue;
+          }
+          assetsOut.push(vfsPath);
+          inBatch.add(vfsPath);
+          break;
+        }
         let content: string;
         try {
           const diskPath = path.join(rootDir, vfsPath.slice(1));
