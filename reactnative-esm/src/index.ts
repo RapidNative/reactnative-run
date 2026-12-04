@@ -35,7 +35,7 @@ import esbuild from "esbuild";
 // @ts-ignore - no type declarations
 import flowRemoveTypes from "flow-remove-types";
 import { sweepCache } from "./retention";
-import { looseClassFields, normalizeBuildPaths, degradeIncompatibleAnimations } from "./output";
+import { looseClassFields, normalizeBuildPaths, degradeIncompatibleAnimations, COMPILE_SKIPPING_BAD_RULES_JS } from "./output";
 import { isValidPackageName, isValidVersionRange } from "./validation";
 import { relevantExternals } from "./chunk-externals";
 import { CODEGEN_SPEC_FILE_RE, RN_CORE_RE, codegenViewConfig } from "./codegen";
@@ -1357,6 +1357,7 @@ const config = require(path.join(workdir, "tailwind.config.js"));
 // we materialized instead.
 config.content = [path.join(workdir, "**/*.{html,js,jsx,ts,tsx,mdx}")];
 const cssSrc = fs.readFileSync(path.join(workdir, "__input.css"), "utf8");
+${COMPILE_SKIPPING_BAD_RULES_JS}
 postcss([tailwind(config)])
 	.process(cssSrc, { from: path.join(workdir, "__input.css") })
 	.then((result) => {
@@ -1366,11 +1367,21 @@ postcss([tailwind(config)])
 			process.stdout.write(JSON.stringify({ web: true, css: result.css }));
 			return;
 		}
-		const data = cssToReactNativeRuntime(result.css, {
+		const options = {
 			...baseOptions,
 			inlineRem: 14,
 			selectorPrefix: typeof config.important === "string" ? config.important : undefined,
-		});
+		};
+		// One rule the native compiler can't parse used to fail every style
+		// (see compileSkippingBadRules in output.ts).
+		const { data, dropped } = compileSkippingBadRules(
+			result.css,
+			(css) => cssToReactNativeRuntime(css, options),
+			(css) => postcss.parse(css)
+		);
+		if (dropped.length > 0) {
+			console.error("[nativewind] dropped " + dropped.length + " rule(s) the native compiler rejects: " + dropped.slice(0, 5).join(" | "));
+		}
 		process.stdout.write(JSON.stringify(data ?? {}));
 	})
 	.catch((err) => {
@@ -1471,11 +1482,12 @@ app.post("/nativewind-css", async (req: Request, res: Response) => {
 			}
 
 			const t = Date.now();
-			const { stdout } = await execFileAsync(
+			const { stdout, stderr } = await execFileAsync(
 				"node",
 				["runner.cjs", workdir, platform],
 				{ cwd: envDir, killSignal: "SIGKILL", timeout: 120000, maxBuffer: 64 * 1024 * 1024 }
 			);
+			if (stderr && stderr.includes("[nativewind] dropped")) console.warn(stderr.trim().slice(0, 600));
 			const data = JSON.parse(stdout);
 			const degraded = platform !== "web" ? degradeIncompatibleAnimations(data, versions) : 0;
 			console.log(

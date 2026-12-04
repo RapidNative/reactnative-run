@@ -127,3 +127,46 @@ export function degradeIncompatibleAnimations(data: unknown, versions: Record<st
 	return stripped;
 }
 
+
+/**
+ * Native CSS: one bad rule must not drop every style.
+ *
+ * Tailwind turns any bracketed text in the project's sources into a class
+ * candidate, so a regex like `.replace(/[-:.Z]/g, '')` becomes the arbitrary
+ * property `[-:.Z]` and the output gains `html .\[-\:\.Z\] { -: .Z; }`.
+ * cssToReactNativeRuntime (lightningcss) refuses that with "Unexpected token
+ * Semicolon" and throws for the WHOLE stylesheet, so rnrun ships the app with
+ * no className styles: flex-1 layouts collapse and Expo Go shows a white
+ * screen, while the web preview (no css-to-rn step) looks fine.
+ *
+ * Compile the stylesheet as before; only when that throws, compile each
+ * top-level block on its own, drop the ones that throw, and compile the rest.
+ * The happy path is one call, byte-identical to before. If no single block
+ * explains the failure, the original error is rethrown.
+ *
+ * Kept as source text because NATIVEWIND_RUNNER runs in a separate node env
+ * (the per-version nativewind install), so the function is spliced into it.
+ * No template syntax in here: it lives inside the runner's template string.
+ */
+export const COMPILE_SKIPPING_BAD_RULES_JS = [
+	"function compileSkippingBadRules(css, compile, parse) {",
+	"\ttry {",
+	"\t\treturn { data: compile(css), dropped: [] };",
+	"\t} catch (err) {",
+	"\t\tconst root = parse(css);",
+	"\t\tconst dropped = [];",
+	"\t\troot.each(function (node) {",
+	"\t\t\ttry { compile(node.toString()); }",
+	"\t\t\tcatch (e) { dropped.push(node.selector || ('@' + node.name)); node.remove(); }",
+	"\t\t});",
+	"\t\tif (dropped.length === 0) throw err;",
+	"\t\treturn { data: compile(root.toString()), dropped: dropped };",
+	"\t}",
+	"}",
+].join("\n");
+
+export const compileSkippingBadRules: <T>(
+	css: string,
+	compile: (css: string) => T,
+	parse: (css: string) => { each(fn: (node: any) => void): void; toString(): string }
+) => { data: T; dropped: string[] } = new Function(`return (${COMPILE_SKIPPING_BAD_RULES_JS});`)();
