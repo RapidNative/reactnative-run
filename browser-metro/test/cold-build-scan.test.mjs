@@ -40,6 +40,12 @@ const SAMPLES = [
   'require(variable); require(`template`); import(variable)',
   "\r\nrequire(\"crlf\")\r\nimport(\"crlf-imp\")\r\n",
   "import x from 'y';\nexport * from \"z\";\nrequire(\"after-imports\")",
+  // One word runs out long before the other, in both orders.
+  'import("only-early")\n' + 'require("r")\n'.repeat(5) + 'require("last")',
+  'require("only-early")\n' + 'import("i")\n'.repeat(5) + 'import("last")',
+  // The next hit of one word sits on a line the other word already consumed.
+  'require("a"); import("b")\nimport("c"); require("d")\nrequire("e")\nimport("f")',
+  'var requireimport = 1; importrequire("x")\nrequire("y")',
 ];
 
 test("findRequires matches the line-by-line reference exactly", () => {
@@ -60,6 +66,30 @@ test("findRequires matches the reference on generated sources", () => {
     for (let j = rand(40); j > 0; j--) src += parts[rand(parts.length)];
     assert.deepEqual(findRequires(src), findRequiresReference(src), JSON.stringify(src));
   }
+});
+
+test("findRequires searches for a word it has run out of only once", () => {
+  // A prebundled CommonJS package: thousands of requires and no import. Searching for
+  // "import" again on every line read the rest of the file each time (quadratic), which
+  // was a 2 s main-thread freeze on a phone while the editor opened.
+  const lines = 5000;
+  const src = Array.from({ length: lines }, (_, i) => `var m${i} = require("dep-${i}");`).join("\n");
+  const counts = { require: 0, import: 0 };
+  const indexOf = String.prototype.indexOf;
+  String.prototype.indexOf = function (needle, ...rest) {
+    if (this.length === src.length && needle in counts) counts[needle]++;
+    return indexOf.call(this, needle, ...rest);
+  };
+  let found;
+  try {
+    found = findRequires(src);
+  } finally {
+    String.prototype.indexOf = indexOf;
+  }
+  assert.equal(found.length, lines);
+  assert.equal(found[lines - 1], `dep-${lines - 1}`);
+  assert.equal(counts.import, 1, `searched for "import" ${counts.import} times`);
+  assert.ok(counts.require <= lines + 1, `searched for "require" ${counts.require} times`);
 });
 
 test("lowerDynamicImports leaves code without an import( untouched", () => {
