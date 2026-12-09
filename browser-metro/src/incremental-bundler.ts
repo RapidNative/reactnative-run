@@ -23,6 +23,9 @@ import type {
   IncrementalBuildResult,
 } from "./types.js";
 
+/** Combined re-prefetches one build may nest: each adds newly found internals, so 1 is the norm. */
+const MAX_NATIVE_EXPANSIONS = 3;
+
 export class IncrementalBundler {
   private fs: VirtualFS;
   private resolver: Resolver;
@@ -45,7 +48,8 @@ export class IncrementalBundler {
   /** Native: direct-dep internal subpaths folded into the combined prefetch
    *  on the second build pass (see the "NATIVE second pass" block in build). */
   private extraNativeSubpaths: string[] = [];
-  private nativeSubpathsExpanded = false;
+  /** How many combined re-prefetches the current build() has nested (see the NATIVE second pass). */
+  private nativeExpansionDepth = 0;
   /** Stable numeric ids for metro-format output (per bundler session). */
   readonly moduleIds = new ModuleIdRegistry();
   /** Bundle-line → module ranges from the last metro emit (for /symbolicate). */
@@ -1124,23 +1128,24 @@ export class IncrementalBundler {
     // which is fatal at runtime. Re-prefetch ONCE with every such subpath
     // included so the server combine-builds them with their base (shared
     // internals via the __rnSubpaths registry), then rebuild the map.
-    if (this.nativePlatform() && !this.nativeSubpathsExpanded) {
-      const internalSubs = Object.keys(this.moduleMap).filter((k) => {
-        if (!this.resolver.isNpmPackage(k)) return false;
-        const base = k.startsWith("@") ? k.split("/").slice(0, 2).join("/") : k.split("/")[0];
-        return base !== k && this.packageVersions[base] !== undefined && !this.extraNativeSubpaths.includes(k);
-      });
-      // A subpath already in the bundle's manifest was combine-built with its
-      // base (or is its own batch entry), so re-requesting it changes nothing.
-      // Only a subpath the bundle lacks is worth a second package-server round
-      // trip and a whole second pass. When one is, the request still carries
-      // every internal subpath, as before, so its hash (and cache) is unchanged.
-      if (internalSubs.some((k) => !(k in this.prefetchedManifest))) {
-        this.nativeSubpathsExpanded = true;
+    //
+    // On EVERY build, not once per bundler: a package added later (react-native-webview in a
+    // running preview, LifeOS 2026-12-08) brings internals the first build never saw, and with a
+    // once-only flag they were fetched as separate copies -- "Cannot read property 'WebView' of
+    // undefined" on the phone until the server restarted. It still ends: each pass adds what it
+    // found to extraNativeSubpaths, which the next check skips; the depth cap is a backstop.
+    if (this.nativePlatform() && this.nativeExpansionDepth < MAX_NATIVE_EXPANSIONS) {
+      const internalSubs = this.nativeInternalsToCombine();
+      if (internalSubs.length) {
         this.extraNativeSubpaths = [...new Set([...this.extraNativeSubpaths, ...internalSubs])];
         this.prefetchedPackages = {};
         this.cache.invalidateNpmPackages();
-        return this.build(entryFile, beforeWalk);
+        this.nativeExpansionDepth++;
+        try {
+          return await this.build(entryFile, beforeWalk);
+        } finally {
+          this.nativeExpansionDepth--;
+        }
       }
     }
 
@@ -1175,6 +1180,23 @@ export class IncrementalBundler {
       removedModules: [],
       buildTime,
     };
+  }
+
+  /**
+   * Native: the direct-dep internals in the module map (react-native/Libraries/..., expo-modules-core
+   * internals) when at least one of them is missing from the combined dependency bundle, else [].
+   * A subpath already in the bundle's manifest was combine-built with its base (or is its own batch
+   * entry), so re-requesting it changes nothing; only a subpath the bundle lacks is worth a second
+   * package-server round trip. When one is, the request carries every internal subpath, so its hash
+   * (and cache) is the same as before.
+   */
+  private nativeInternalsToCombine(): string[] {
+    const internalSubs = Object.keys(this.moduleMap).filter((k) => {
+      if (!this.resolver.isNpmPackage(k)) return false;
+      const base = k.startsWith("@") ? k.split("/").slice(0, 2).join("/") : k.split("/")[0];
+      return base !== k && this.packageVersions[base] !== undefined && !this.extraNativeSubpaths.includes(k);
+    });
+    return internalSubs.some((k) => !(k in this.prefetchedManifest)) ? internalSubs : [];
   }
 
   /** Incremental rebuild based on file changes */
@@ -1403,6 +1425,13 @@ export class IncrementalBundler {
     while (newDeps.size > 0) {
       await this.fetchNpmPackages(newDeps);
       newDeps = this.findTransitiveNpmDeps(skipNames);
+    }
+    // Native: a newly used package (react-native-webview, already declared, first imported by this
+    // change) required react-native internals the combined bundle doesn't have. Fetched one by one
+    // above they are second copies of RN's singletons, so the device gets "Cannot read property
+    // 'WebView' of undefined" (LifeOS, 2026-12-08). A full build folds them into the combined bundle.
+    if (this.nativePlatform() && this.nativeInternalsToCombine().length) {
+      return this.build(this.entryFile);
     }
     await this.applyOverrideModules(skipNames);
 
