@@ -83,3 +83,36 @@ test("an edit that imports the wrapped package again keeps the wrap", async () =
   assert.match(r.bundle, /"some-lib__original": function[^]*?real: true/);
   assert.ok(!requested.some((u) => u.includes("__original")));
 });
+
+// Biomed Family (2026-12-14): every save's hot update also carried
+// "expo-sensors__original". The "new npm packages" check compared against the
+// pre-rebuild npm set, which leaves the originals out on purpose (so they are
+// never fetched), so the original looked new on every rebuild. The preview
+// found no accept boundary for it and every artboard did a full reload.
+test("a hot update does not resend <name>__original the client already has", async () => {
+  const vfs = new VirtualFS(structuredClone(FILES));
+  const bundler = makeBundler(vfs, []);
+  await bundler.build("/index.js");
+  for (let i = 0; i < 3; i++) {
+    vfs.write("/a.js", `module.exports = ${i + 2};`);
+    bundler.updateFS(vfs);
+    const r = await bundler.rebuild([{ path: "/a.js", type: "update" }]);
+    assert.ok(r.hmrUpdate && !r.hmrUpdate.requiresReload, `rebuild ${i}: hot update`);
+    assert.deepStrictEqual(Object.keys(r.hmrUpdate.updatedModules), ["/a.js"], `rebuild ${i}: only the edited file`);
+    assert.deepStrictEqual(r.hmrUpdate.addedModules, [], `rebuild ${i}: nothing new`);
+  }
+});
+
+test("a package first used after the first build still ships its wrap and original in the update", async () => {
+  const files = structuredClone(FILES);
+  files["/index.js"] = { content: 'require("./a");', isExternal: false };
+  const vfs = new VirtualFS(files);
+  const bundler = makeBundler(vfs, []);
+  await bundler.build("/index.js");
+  vfs.write("/a.js", 'module.exports = require("some-lib");');
+  bundler.updateFS(vfs);
+  const r = await bundler.rebuild([{ path: "/a.js", type: "update" }]);
+  const sent = Object.keys(r.hmrUpdate.updatedModules).sort();
+  assert.deepStrictEqual(sent, ["/a.js", "some-lib", "some-lib__original"]);
+  assert.match(r.hmrUpdate.updatedModules["some-lib"], /wrapped: true/);
+});

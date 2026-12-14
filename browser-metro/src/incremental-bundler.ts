@@ -1250,12 +1250,10 @@ export class IncrementalBundler {
       }
     }
 
-    // Snapshot which npm packages exist before this rebuild so we can detect
-    // newly-introduced ones. New packages must be injected into HMR updatedModules
-    // so the running iframe's `modules` closure has them before re-execution —
+    // Every module the client has now: the HMR update says which ones are new
+    // (addedModules), and injects new npm packages into updatedModules so the
+    // running iframe's `modules` closure has them before re-execution --
     // otherwise require('new-package') throws "Module not found".
-    const preRebuildNpmIds = new Set<string>(npmPackagesNeeded);
-    // Every module the client has now, so the HMR update can say which ones are new (addedModules).
     const preRebuildIds = new Set<string>(Object.keys(this.moduleMap));
 
     // Phase 1: Classify changes and collect files to reprocess
@@ -1514,8 +1512,14 @@ export class IncrementalBundler {
         // The HMR runtime's Phase 3 (module factory replacement) will add them to
         // `modules` before re-executing changed files, preventing "Module not found"
         // when a newly-generated component imports a package for the first time.
+        // "New" = not in the module map before this rebuild. Not the npm set
+        // collected above (npmPackagesNeeded): it leaves out the "<name>__original" copies on purpose (they
+        // must never be fetched), so each one looked new on every rebuild and
+        // went out in every update; the preview found no accept boundary for
+        // it and every artboard did a full reload on each save (Biomed Family,
+        // expo-sensors, 2026-12-14).
         for (const [id, code] of Object.entries(this.moduleMap)) {
-          if (this.resolver.isNpmPackage(id) && !preRebuildNpmIds.has(id)) {
+          if (this.resolver.isNpmPackage(id) && !preRebuildIds.has(id)) {
             updatedModules[id] = code;
           }
         }
