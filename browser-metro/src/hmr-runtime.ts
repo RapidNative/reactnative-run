@@ -67,8 +67,10 @@ export const HMR_RUNTIME_TEMPLATE = `(function(modules, reverseDeps, entryId, re
     return module.exports;
   }
 
-  // Walk reverse deps to find nearest module.hot.accept() boundary
-  function findAcceptBoundary(changedId) {
+  // Walk reverse deps to find nearest module.hot.accept() boundary.
+  // \`path\` collects every module passed on the way (changed module up to, not
+  // including, the boundaries); see applyUpdate for when they are re-executed.
+  function findAcceptBoundary(changedId, path) {
     var visited = {};
     var queue = [changedId];
     var boundaries = [];
@@ -86,6 +88,7 @@ export const HMR_RUNTIME_TEMPLATE = `(function(modules, reverseDeps, entryId, re
         boundaries.push(current);
         continue;
       }
+      if (path && current !== changedId) path.push(current);
       // Walk upward through reverse deps
       var parents = reverseDeps[current];
       if (!parents || parents.length === 0) {
@@ -114,13 +117,32 @@ export const HMR_RUNTIME_TEMPLATE = `(function(modules, reverseDeps, entryId, re
     var modulesToReExecute = new Set();
 
     for (var uid in updatedModules) {
-      var boundaries = findAcceptBoundary(uid);
+      var between = [];
+      var boundaries = findAcceptBoundary(uid, between);
       if (!boundaries) {
         needsReload = true;
         break;
       }
       for (var b = 0; b < boundaries.length; b++) {
         modulesToReExecute.add(boundaries[b]);
+      }
+      // The modules in between are re-executed only when one of them (or the
+      // changed module) is in an error state. Then they hold a cached error,
+      // not working state: expo-router's route context sits between a route
+      // and the accepting entry and keeps a route's evaluation error, so a
+      // route fixed by a hot update kept re-throwing the old error until a full
+      // reload (GO VRRUUM, 2026-12-10). Otherwise they are left alone, as
+      // before: re-running a healthy module in between (a plain .ts file that
+      // creates a context or a store) would make a second instance that the
+      // screens not re-executed don't share.
+      var errored = !!(cache[uid] && cache[uid].hasError);
+      for (var p = 0; p < between.length && !errored; p++) {
+        if (cache[between[p]] && cache[between[p]].hasError) errored = true;
+      }
+      if (errored) {
+        for (var q = 0; q < between.length; q++) {
+          modulesToReExecute.add(between[q]);
+        }
       }
       modulesToReExecute.add(uid);
     }
