@@ -10,12 +10,16 @@ function isTagNameChar(c: number): boolean {
     (c >= 97 && c <= 122) || // A-Z, a-z
     (c >= 48 && c <= 57) || // 0-9
     c === 95 ||
+    c === 36 ||
     c === 46
-  ); // _, .
+  ); // _, $, .
 }
 
+// `$` is a legal identifier character, so `<Thread$.Provider>` and `<$Slot />` are tags. Without it the
+// name ended at `$` and the attribute was written into the middle of it (`<Thread dataSet={...}$.Provider>`),
+// which fails to parse and blanks every artboard of the project.
 function isTagStartChar(c: number): boolean {
-  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95; // A-Z, a-z, _
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36; // A-Z, a-z, _, $
 }
 
 function isWordChar(c: number): boolean {

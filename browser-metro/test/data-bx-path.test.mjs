@@ -45,3 +45,31 @@ test('an apostrophe in JSX text does not swallow the tags on later lines', () =>
   const out = run(src);
   assert.match(out, /<View dataSet=\{\{"bx-path":"\/components\/E\.tsx:2:11"\}\} \/>/);
 });
+
+// A screen (Dec 2026) named a context `Thread$` and rendered `<Thread$.Provider value={...}>`. The tag name
+// stopped at `$`, the attribute landed inside the name, and the whole artboard bundle failed with
+//   Error transforming <file>: Expected either /> or > at the end of the tag.
+test('a tag name may contain $ (Thread$.Provider)', () => {
+  const src = [
+    "import { createContext } from 'react';",
+    "import { View } from 'react-native';",
+    'const Thread$ = createContext(null);',
+    'export default function E() { return <Thread$.Provider value={1}><View /></Thread$.Provider>; }',
+  ].join('\n');
+  const out = run(src);
+  assert.doesNotMatch(out, /<Thread [^>]*\$\.Provider/, 'the attribute must not split the tag name');
+  assert.match(out, /<Thread\$\.Provider dataSet=\{\{"bx-path":"\/components\/E\.tsx:4:38"\}\} value=\{1\}>/);
+  assert.match(out, /<\/Thread\$\.Provider>/);
+});
+
+test('a tag name may start with $', () => {
+  const src = "import { View } from 'react-native';\nconst $Slot = View;\nexport default function E() { return <$Slot />; }";
+  const out = run(src);
+  assert.match(out, /<\$Slot dataSet=\{\{"bx-path":"\/components\/E\.tsx:3:38"\}\} \/>/);
+});
+
+test('$ in ordinary code is left alone', () => {
+  const src = 'const a$ = 1; const ok = a$ <b$ ? 1 : 2;\nconst t = `${a$}<x>`;\nexport default function E() { return <View />; }';
+  const out = run(src);
+  assert.ok(out.startsWith('const a$ = 1; const ok = a$ <b$ ? 1 : 2;\nconst t = `${a$}<x>`;\n'));
+});
