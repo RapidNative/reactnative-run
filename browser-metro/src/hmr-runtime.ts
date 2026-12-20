@@ -102,6 +102,12 @@ export const HMR_RUNTIME_TEMPLATE = `(function(modules, reverseDeps, entryId, re
     return boundaries.length > 0 ? boundaries : null;
   }
 
+  // The hook names a module's code mentions, in order. Source map comments are
+  // left out: their base64 could contain anything.
+  function hookSequence(code) {
+    return (String(code).replace(/\\/\\/# source.*/g, '').match(/\\buse[A-Z][a-zA-Z0-9]*/g) || []).join(' ');
+  }
+
   function applyUpdate(updatedModules, removedModules, newReverseDeps) {
     // Merge updated reverse deps so boundary walk sees new modules
     if (newReverseDeps) {
@@ -115,6 +121,12 @@ export const HMR_RUNTIME_TEMPLATE = `(function(modules, reverseDeps, entryId, re
     // out the accept registrations before the boundary walk could see them.
     var needsReload = false;
     var modulesToReExecute = new Set();
+    // A component's refresh signature only lists the hooks in its own file. When
+    // a custom hook in a plain module (useWeather.ts) changes which hooks it
+    // uses, that signature stays the same, so React kept the old state and ran
+    // the new hooks against it ("Should have a queue. You are likely calling
+    // Hooks conditionally"). Such an update resets the components it re-executes.
+    var hooksChanged = false;
 
     for (var uid in updatedModules) {
       var between = [];
@@ -125,6 +137,10 @@ export const HMR_RUNTIME_TEMPLATE = `(function(modules, reverseDeps, entryId, re
       }
       for (var b = 0; b < boundaries.length; b++) {
         modulesToReExecute.add(boundaries[b]);
+      }
+      // A module that accepts its own updates carries its own signature.
+      if (modules[uid] && boundaries.indexOf(uid) === -1 && hookSequence(modules[uid]) !== hookSequence(updatedModules[uid])) {
+        hooksChanged = true;
       }
       // The modules in between are re-executed only when one of them (or the
       // changed module) is in an error state. Then they hold a cached error,
@@ -188,6 +204,7 @@ export const HMR_RUNTIME_TEMPLATE = `(function(modules, reverseDeps, entryId, re
     modulesToReExecute.forEach(function(execId) {
       delete cache[execId];
     });
+    window.__HMR_RESET_STATE__ = hooksChanged; // read by the React Refresh postamble
     modulesToReExecute.forEach(function(execId) {
       try {
         require(execId);
@@ -196,6 +213,8 @@ export const HMR_RUNTIME_TEMPLATE = `(function(modules, reverseDeps, entryId, re
         window.parent.postMessage({ type: 'hmr-full-reload' }, '*');
       }
     });
+
+    window.__HMR_RESET_STATE__ = false;
 
     // Phase 6: React Refresh -- tell React to re-render with new component definitions
     if (reactRefreshEnabled && window.__REACT_REFRESH_RUNTIME__) {

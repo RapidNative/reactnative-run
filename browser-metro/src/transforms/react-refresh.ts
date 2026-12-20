@@ -173,7 +173,8 @@ export function createReactRefreshTransformer(
       for (const name of components) {
         postamble +=
           'if (typeof ' + name + ' === "function") {\n' +
-          '  _s_' + name + '(' + name + ', ' + JSON.stringify(hookSig) + ');\n' +
+          // __HMR_RESET_STATE__: a custom hook in another file changed its hooks (hmr-runtime.ts)
+          '  _s_' + name + '(' + name + ', ' + JSON.stringify(hookSig) + ', window.__HMR_RESET_STATE__ === true);\n' +
           '  $RefreshReg$(' + name + ', ' + JSON.stringify(name) + ');\n' +
           '}\n';
       }
