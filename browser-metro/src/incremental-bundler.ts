@@ -1059,6 +1059,7 @@ export class IncrementalBundler {
     const startTime = performance.now();
 
     this.entryFile = entryFile;
+    this.fullBuildIncomplete = true;
     this.moduleMap = {};
     this.sourceMapMap = {};
     this.packageVersions = this.getPackageVersions();
@@ -1169,6 +1170,9 @@ export class IncrementalBundler {
 
     const bundle = this.emitBundle();
     const buildTime = performance.now() - startTime;
+    // Every client loads this bundle whole, so nothing is owed to them any more.
+    this.fullBuildIncomplete = false;
+    this.undelivered.clear();
 
     return {
       bundle,
@@ -1199,8 +1203,51 @@ export class IncrementalBundler {
     return internalSubs.some((k) => !(k in this.prefetchedManifest)) ? internalSubs : [];
   }
 
+  /**
+   * Modules an earlier rebuild picked up and then failed before its update went out.
+   *
+   * rebuild() changes the module map and the graph while it walks, then can still throw: another
+   * file in the batch is half-edited, or a package fetch drops. Nothing is sent for that rebuild.
+   * The next one only looked at its own changes, and a module already in the graph is not walked
+   * again, so an open preview never got those files: it kept the old code of a changed screen and
+   * threw "Module not found: /src/lib/purchases.ts" for a file saved minutes earlier, until the
+   * page was reloaded (a free project, 2026-12-19). They are carried here and go out with the
+   * next rebuild that succeeds.
+   */
+  private undelivered = new Set<string>();
+
+  /**
+   * True from the start of a full build until it finishes. build() empties the module map first,
+   * so one that throws (a package fetch that failed) leaves a partial map behind, while the graph
+   * still says every file is known. rebuild() must not build on that: it starts over.
+   */
+  private fullBuildIncomplete = false;
+
   /** Incremental rebuild based on file changes */
   async rebuild(changes: FileChange[]): Promise<IncrementalBuildResult> {
+    if (this.entryFile && this.fullBuildIncomplete) {
+      return this.build(this.entryFile);
+    }
+    const progress: { touched?: Set<string>; rebuilt?: string[] } = {};
+    // What this rebuild carries (it reads `undelivered` before its first await). Only these are
+    // known to have gone out when it succeeds: a rebuild that overlaps this one (a background
+    // nativewind refresh in the cli) can fail meanwhile and add files this one never sent.
+    const owed = [...this.undelivered];
+    try {
+      const result = await this.rebuildChanges(changes, progress);
+      for (const id of owed) this.undelivered.delete(id);
+      return result;
+    } catch (err) {
+      for (const id of progress.touched ?? []) this.undelivered.add(id);
+      for (const id of progress.rebuilt ?? []) this.undelivered.add(id);
+      throw err;
+    }
+  }
+
+  private async rebuildChanges(
+    changes: FileChange[],
+    progress: { touched?: Set<string>; rebuilt?: string[] },
+  ): Promise<IncrementalBuildResult> {
     const startTime = performance.now();
 
     if (!this.entryFile) {
@@ -1236,6 +1283,8 @@ export class IncrementalBundler {
     const removedModules: string[] = [];
     const filesToReprocess = new Set<string>();
     const npmPackagesNeeded = new Set<string>();
+    progress.touched = filesToReprocess;
+    progress.rebuilt = rebuiltModules;
 
     // Collect all npm packages already in the module map -- except the
     // originals kept for overrides ("<name>__original", see
@@ -1351,9 +1400,33 @@ export class IncrementalBundler {
       }
     }
 
+    // What a failed rebuild left unsent (see `undelivered`) goes after this batch's own files. A
+    // file that exists is processed again, from the cache when it has not changed since; a stub
+    // for a missing one is sent as it is.
+    const carried = new Set<string>();
+    for (const id of this.undelivered) {
+      if (filesToReprocess.has(id)) continue;
+      if (this.fs.exists(id)) {
+        carried.add(id);
+        filesToReprocess.add(id);
+      } else if (this.moduleMap[id] !== undefined) {
+        rebuiltModules.push(id);
+      }
+    }
+
     // Phase 2: Reprocess each affected file
+    let unreachable: Set<string> | null = null;
     for (const filePath of filesToReprocess) {
       if (!this.fs.exists(filePath)) continue;
+      // A carried file the entry no longer reaches is on its way out (Phase 4 drops it).
+      // Processing it could only fail the rebuild again, for good if it is the file that was
+      // broken. Reachability, not "has an importer": a broken file whose only importer is itself
+      // cut off still has that importer in the graph. Carried files come after this batch's own,
+      // so the batch's import changes are in the graph by the time this is computed.
+      if (carried.has(filePath) && filePath !== this.entryFile) {
+        unreachable ??= this.graph.findOrphans(this.entryFile);
+        if (unreachable.has(filePath)) continue;
+      }
 
       const { localDeps, npmDeps } = this.processFile(filePath);
       rebuiltModules.push(filePath);
