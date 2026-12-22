@@ -226,6 +226,39 @@ var __appearanceShim = (function (base) {
     },
   };
 })(__rnw && __rnw.Appearance);
+// ---- Image.resolveAssetSource --------------------------------------------
+// react-native-web's Image has getSize, prefetch and queryCache but no
+// resolveAssetSource. An app that warms its images on launch,
+//   const uri = Image.resolveAssetSource(require('../assets/emblem.png'))?.uri;
+//   if (uri) Image.prefetch(uri);
+// works on a phone and threw "Cannot read properties of undefined (reading
+// 'call')" from its root layout here, leaving every screen blank.
+//
+// In this preview an imported image is { uri } (or a path string). Same
+// answers as React Native's resolveAssetSource: a source object ({ uri, ... },
+// or an array of them) comes back as it is, the same object; a bundled image
+// comes back as { uri, scale: 1 } (its width and height are not known here).
+// Numbers (native asset ids) do not exist on web: null, as native answers for
+// an id it does not know.
+function __resolveAssetSource(source) {
+  if (source == null) return null;
+  if (typeof source === "string") return { uri: source, scale: 1 };
+  if (typeof source === "object") {
+    // An ES module's default export ({ default: "/a.png" }) is the image.
+    if (typeof source.uri !== "string" && source.default != null && source.default !== source && !Array.isArray(source)) {
+      return __resolveAssetSource(source.default);
+    }
+    return source;
+  }
+  return null;
+}
+try {
+  if (__rnw && __rnw.Image && typeof __rnw.Image.resolveAssetSource !== "function") {
+    __rnw.Image.resolveAssetSource = __resolveAssetSource;
+  }
+} catch (e) {
+  /* a frozen Image: leave it as react-native-web ships it */
+}
 try {
   module.exports = new Proxy(__rnw, {
     get: function (target, prop, receiver) {
