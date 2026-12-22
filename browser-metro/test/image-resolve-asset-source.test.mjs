@@ -37,17 +37,25 @@ test("Image.resolveAssetSource returns the uri of an imported image", () => {
   assert.equal(typeof RN.Image.prefetch, "function", "the other statics are untouched");
 });
 
-test("width and height given with the source are kept", () => {
+test("a source object comes back as it is, as React Native returns it", () => {
   const RN = loadShim(stubRnw({}));
-  const out = RN.Image.resolveAssetSource({ uri: "/a.png", width: 40, height: 20 });
-  assert.equal(out.width, 40);
-  assert.equal(out.height, 20);
-  assert.equal(out.scale, 1);
+  const remote = { uri: "https://x.test/a.png", width: 40, height: 20, headers: { a: "b" } };
+  assert.equal(RN.Image.resolveAssetSource(remote), remote);
+  const set = [{ uri: "/a.png", scale: 1 }, { uri: "/a@2x.png", scale: 2 }];
+  assert.equal(RN.Image.resolveAssetSource(set), set);
+  const empty = {};
+  assert.equal(RN.Image.resolveAssetSource(empty), empty, "no uri: still the object, so .uri is undefined, not a throw");
+});
+
+test("a bundled image (a path string here) is { uri, scale: 1 }", () => {
+  const RN = loadShim(stubRnw({}));
+  assert.deepEqual({ ...RN.Image.resolveAssetSource("/assets/emblem.png") }, { uri: "/assets/emblem.png", scale: 1 });
+  assert.deepEqual({ ...RN.Image.resolveAssetSource({ default: "/assets/emblem.png" }) }, { uri: "/assets/emblem.png", scale: 1 });
 });
 
 test("nothing to resolve is null, never a throw", () => {
   const RN = loadShim(stubRnw({}));
-  for (const v of [null, undefined, 7, {}, { uri: 5 }]) assert.equal(RN.Image.resolveAssetSource(v), null);
+  for (const v of [null, undefined, 7]) assert.equal(RN.Image.resolveAssetSource(v), null);
 });
 
 test("a resolveAssetSource that react-native-web provides is left alone", () => {

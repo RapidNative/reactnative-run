@@ -234,19 +234,21 @@ var __appearanceShim = (function (base) {
 // works on a phone and threw "Cannot read properties of undefined (reading
 // 'call')" from its root layout here, leaving every screen blank.
 //
-// In this preview an imported image is { uri } (or a path string), so the
-// answer is that uri. Numbers (native asset ids) do not exist on web: null,
-// as native answers for an id it does not know.
+// In this preview an imported image is { uri } (or a path string). Same
+// answers as React Native's resolveAssetSource: a source object ({ uri, ... },
+// or an array of them) comes back as it is, the same object; a bundled image
+// comes back as { uri, scale: 1 } (its width and height are not known here).
+// Numbers (native asset ids) do not exist on web: null, as native answers for
+// an id it does not know.
 function __resolveAssetSource(source) {
   if (source == null) return null;
   if (typeof source === "string") return { uri: source, scale: 1 };
   if (typeof source === "object") {
-    if (typeof source.uri === "string") {
-      var out = { scale: 1 };
-      for (var k in source) out[k] = source[k];
-      return out;
+    // An ES module's default export ({ default: "/a.png" }) is the image.
+    if (typeof source.uri !== "string" && source.default != null && source.default !== source && !Array.isArray(source)) {
+      return __resolveAssetSource(source.default);
     }
-    if (source.default != null && source.default !== source) return __resolveAssetSource(source.default);
+    return source;
   }
   return null;
 }
