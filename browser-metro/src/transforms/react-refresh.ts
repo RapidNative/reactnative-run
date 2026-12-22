@@ -126,15 +126,34 @@ function importedHookExpressions(transformedCode: string): string[] {
  * update. Babel's react-refresh plugin gets the same result with getCustomHooks.
  */
 function buildHookKeyCode(
+  filename: string,
   hookSig: string,
   hooks: string[],
   imported: string[],
 ): string {
+  // Each imported hook adds its key, read when the module runs. A hook that is
+  // not there yet is an import cycle at work (AuthContext.tsx imports
+  // LoginModal.tsx, which takes useAuth from AuthContext.tsx: on the first
+  // load LoginModal finishes before useAuth exists). It would be there when the
+  // module is re-run by a hot update, so the key would change on an edit that
+  // touched no hooks and the screen would lose its state. So what a module saw
+  // the first time it ran decides, per import, for this page load
+  // (__RNRUN_HOOK_DEPS__): an import that was missing then is left out of the
+  // key for good (the names-only signature, as before), and one that is
+  // missing in a later run (a cycle entered from the other side) keeps the key
+  // it last had.
   let code =
-    "var _refreshKey = (function (g, key, deps) {\n" +
+    "var _refreshKey = (function (g, file, key, deps) {\n" +
     "  var keys = g.__RNRUN_HOOK_KEYS__ || (g.__RNRUN_HOOK_KEYS__ = new WeakMap());\n" +
+    "  var seen = g.__RNRUN_HOOK_DEPS__ || (g.__RNRUN_HOOK_DEPS__ = {});\n" +
     "  for (var i = 0; i < deps.length; i++) {\n" +
-    "    try { var f = deps[i](); if (typeof f === \"function\" && keys.has(f)) key += \"\\n\" + keys.get(f); } catch (e) {}\n" +
+    "    var id = file + \"\\n\" + deps[i][0], part = undefined;\n" +
+    "    try { var f = deps[i][1](); if (typeof f === \"function\" && keys.has(f)) part = keys.get(f); } catch (e) {}\n" +
+    "    var known = Object.prototype.hasOwnProperty.call(seen, id);\n" +
+    "    if (known && seen[id] === null) continue;\n" +
+    "    if (part === undefined) { if (!known) { seen[id] = null; continue; } part = seen[id]; }\n" +
+    "    seen[id] = part;\n" +
+    "    key += \"\\n\" + part;\n" +
     "  }\n" +
     "  var h = 5381;\n" +
     "  for (var j = 0; j < key.length; j++) h = ((h << 5) + h + key.charCodeAt(j)) | 0;\n" +
@@ -142,8 +161,8 @@ function buildHookKeyCode(
     // globalThis is `window` in the preview and `global` on the phone; a module
     // can also run where there is no window (an API route).
     '})(typeof globalThis !== "undefined" ? globalThis : typeof global !== "undefined" ? global : window, ' +
-    JSON.stringify(hookSig) + ", [" +
-    imported.map((e) => "function () { return " + e + "; }").join(", ") +
+    JSON.stringify(filename) + ", " + JSON.stringify(hookSig) + ", [" +
+    imported.map((e) => "[" + JSON.stringify(e) + ", function () { return " + e + "; }]").join(", ") +
     "]);\n";
   for (const name of hooks) {
     code += "if (typeof " + name + ' === "function") _refreshKey.add(' + name + ");\n";
@@ -187,6 +206,7 @@ export function createReactRefreshTransformer(
       const hookSig = extractHookSignature(params.src + result.code);
       // ...and the part of the signature that follows the hooks this module imports.
       const hookKeyCode = buildHookKeyCode(
+        params.filename,
         hookSig,
         hooks,
         importedHookExpressions(result.code),

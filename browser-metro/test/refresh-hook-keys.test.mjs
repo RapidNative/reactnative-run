@@ -139,6 +139,28 @@ export default function Layout() { return React.createElement(AuthProvider, null
     },
     steps: [{ [HOOK]: `import { useThing } from '/src/b.ts';\nexport function useWeather() { return String(useThing()); }` }],
   },
+  importCycle: (() => {
+    // AuthContext.tsx renders LoginModal.tsx, which takes useAuth from AuthContext.tsx. On the
+    // first load LoginModal finishes before useAuth exists; a hot update re-runs it after.
+    const modal = (extra) => `import React, { useState } from 'react';
+import { useAuth } from '/src/AuthContext.tsx';
+export default function LoginModal() { const [id] = useState(() => ++globalThis.__mounts); return 'm' + id + '|' + useAuth().user; }${extra}`;
+    return {
+      root: '/app/_layout.tsx',
+      files: {
+        '/app/_layout.tsx': `import React from 'react';
+import { AuthProvider } from '/src/AuthContext.tsx';
+export default function Layout() { return React.createElement(AuthProvider); }`,
+        '/src/AuthContext.tsx': `import React, { createContext, useContext, useState } from 'react';
+import LoginModal from '/src/LoginModal.tsx';
+const Ctx = createContext(null);
+export function AuthProvider() { const [user] = useState('riya'); return React.createElement(Ctx.Provider, { value: { user } }, React.createElement(LoginModal)); }
+export function useAuth() { return useContext(Ctx); }`,
+        '/src/LoginModal.tsx': modal(''),
+      },
+      steps: [{ '/src/LoginModal.tsx': modal('\n// saved') }, { '/src/LoginModal.tsx': modal('\n// saved again') }],
+    };
+  })(),
 };
 
 // ---------------------------------------------------------------- harness
@@ -159,6 +181,7 @@ function freshReact() {
   const g = globalThis;
   delete g.__REACT_DEVTOOLS_GLOBAL_HOOK__;
   delete g.__RNRUN_HOOK_KEYS__;
+  delete g.__RNRUN_HOOK_DEPS__;
   g.IS_REACT_ACT_ENVIRONMENT = true;
   g.__mounts = 0;
   g.__root = null;
@@ -383,6 +406,10 @@ for (const [target, boot] of targets) {
       await play(scenarios.hookInsideHook, boot),
       native ? ['m1|wnull', 'm2|w7', 'm2|W7'] : ['m1|wnull', 'm2|wnull', 'm3|W7'],
     );
+  });
+
+  run('a screen in an import cycle with its hook keeps its state when saved', async () => {
+    assert.deepEqual(await play(scenarios.importCycle, boot), ['m1|riya', 'm1|riya', 'm1|riya']);
   });
 
   run('a hook file takes an inner hook from another file, hook names unchanged', async () => {
