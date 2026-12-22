@@ -65,8 +65,96 @@ function detectComponents(originalSrc: string, transformedCode: string): string[
   return components;
 }
 
+/** Custom hooks a module defines at its top level: `function useX(` and `const useX =`. */
+function detectHooks(transformedCode: string): string[] {
+  const seen = new Set<string>();
+  const patterns = [
+    /\bfunction\s+(use[A-Z][a-zA-Z0-9]*)\s*\(/g,
+    /\b(?:const|let|var)\s+(use[A-Z][a-zA-Z0-9]*)\s*=/g,
+  ];
+  for (const re of patterns) {
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(transformedCode)) !== null) seen.add(m[1]);
+  }
+  return [...seen];
+}
+
+/**
+ * Expressions that read the hooks a module imports, as sucrase compiled them:
+ * `_useWeather.useWeather`, `NS.useThing`, `_react2.default.useMemo`, and
+ * `_useWeather2.default` for a default import. Only names that sucrase bound to
+ * a `require()` are used, so every expression is safe to evaluate at the end of
+ * the module.
+ */
+function importedHookExpressions(transformedCode: string): string[] {
+  const roots = new Set<string>();
+  const defaults = new Set<string>();
+  let m: RegExpExecArray | null;
+  const requireRe = /\bvar\s+([\w$]+)\s*=\s*require\(/g;
+  while ((m = requireRe.exec(transformedCode)) !== null) roots.add(m[1]);
+  const interopRe = /\bvar\s+([\w$]+)\s*=\s*_interopRequire(Default|Wildcard)\(\s*[\w$]+\s*\)/g;
+  while ((m = interopRe.exec(transformedCode)) !== null) {
+    roots.add(m[1]);
+    if (m[2] === "Default") defaults.add(m[1]);
+  }
+  const out = new Set<string>();
+  for (const name of defaults) out.add(name + ".default");
+  // No lookbehind: this runs in customers' browsers, and older Safari cannot parse one.
+  const memberRe = /(^|[^\w$.])([\w$]+)((?:\.default)?)\.(use[A-Z][a-zA-Z0-9]*)\b/g;
+  while ((m = memberRe.exec(transformedCode)) !== null) {
+    if (roots.has(m[2])) out.add(m[2] + m[3] + "." + m[4]);
+  }
+  return [...out];
+}
+
+/**
+ * Code for the end of a module: works out the module's refresh key and records
+ * it for the hooks the module defines.
+ *
+ * A refresh signature made of the hook names in a component's own file cannot
+ * see a custom hook in ANOTHER file change the hooks it uses. React Refresh
+ * then keeps the component's state and the new hooks run against the old state:
+ * "Should have a queue", "Rendered more hooks", or a TypeError reading [1] of
+ * null in updateMemo / updateCallback ("prevState is null" in Firefox).
+ *
+ * So each module records a key for every hook it defines (its own hook names
+ * plus the keys of the hooks it imports), and a component's signature is its
+ * file's hook names plus the keys of the hooks it imports. The key is read from
+ * the very functions the module is bound to, so it changes exactly when the
+ * hooks this module will call have changed: through a barrel file, through a
+ * hook that calls another hook, and when the screen is only re-run by a later
+ * update. Babel's react-refresh plugin gets the same result with getCustomHooks.
+ */
+function buildHookKeyCode(
+  hookSig: string,
+  hooks: string[],
+  imported: string[],
+): string {
+  let code =
+    "var _refreshKey = (function (g, key, deps) {\n" +
+    "  var keys = g.__RNRUN_HOOK_KEYS__ || (g.__RNRUN_HOOK_KEYS__ = new WeakMap());\n" +
+    "  for (var i = 0; i < deps.length; i++) {\n" +
+    "    try { var f = deps[i](); if (typeof f === \"function\" && keys.has(f)) key += \"\\n\" + keys.get(f); } catch (e) {}\n" +
+    "  }\n" +
+    "  var h = 5381;\n" +
+    "  for (var j = 0; j < key.length; j++) h = ((h << 5) + h + key.charCodeAt(j)) | 0;\n" +
+    "  return { key: key, add: function (f) { if (typeof f === \"function\") keys.set(f, \"#\" + (h >>> 0).toString(36)); } };\n" +
+    // globalThis is `window` in the preview and `global` on the phone; a module
+    // can also run where there is no window (an API route).
+    '})(typeof globalThis !== "undefined" ? globalThis : typeof global !== "undefined" ? global : window, ' +
+    JSON.stringify(hookSig) + ", [" +
+    imported.map((e) => "function () { return " + e + "; }").join(", ") +
+    "]);\n";
+  for (const name of hooks) {
+    code += "if (typeof " + name + ' === "function") _refreshKey.add(' + name + ");\n";
+  }
+  return code;
+}
+
 /**
  * Wrap a base transformer with React Refresh instrumentation for .tsx/.jsx.
+ * A file of any source type that defines hooks also records their refresh keys
+ * (buildHookKeyCode), so the screens that use them know when to reset.
  *
  * style "web" (default): the historical browser runtime -- registration goes
  * through window.__REACT_REFRESH_RUNTIME__ and a module.hot.accept() marks
@@ -85,17 +173,30 @@ export function createReactRefreshTransformer(
     transform(params) {
       const result = base.transform(params);
 
-      if (!isJsxFile(params.filename)) {
+      if (!/\.[cm]?[jt]sx?$/.test(params.filename)) {
         return result;
       }
 
-      const components = detectComponents(params.src, result.code);
-      if (components.length === 0) {
+      const components = isJsxFile(params.filename) ? detectComponents(params.src, result.code) : [];
+      const hooks = detectHooks(result.code);
+      if (components.length === 0 && hooks.length === 0) {
         return result;
       }
 
       // Compute hook signature for this module — changes when hooks are added/removed
       const hookSig = extractHookSignature(params.src + result.code);
+      // ...and the part of the signature that follows the hooks this module imports.
+      const hookKeyCode = buildHookKeyCode(
+        hookSig,
+        hooks,
+        importedHookExpressions(result.code),
+      );
+
+      if (components.length === 0) {
+        // A file that only defines hooks (useWeather.ts): record their keys.
+        // No registration and no accept, so it is not a refresh boundary.
+        return { code: result.code + "\n" + hookKeyCode, sourceMap: result.sourceMap };
+      }
 
       if (style === "metro") {
         let preamble = "";
@@ -103,11 +204,11 @@ export function createReactRefreshTransformer(
           preamble +=
             "var _s_" + name + ' = typeof $RefreshSig$ === "function" ? $RefreshSig$() : function(t){return t;};\n';
         }
-        let postamble = "\n";
+        let postamble = "\n" + hookKeyCode;
         for (const name of components) {
           postamble +=
             'if (typeof ' + name + ' === "function" && typeof $RefreshReg$ === "function") {\n' +
-            "  _s_" + name + "(" + name + ", " + JSON.stringify(hookSig) + ");\n" +
+            "  _s_" + name + "(" + name + ", _refreshKey.key);\n" +
             "  $RefreshReg$(" + name + ", " + JSON.stringify(name) + ");\n" +
             "}\n";
         }
@@ -169,12 +270,12 @@ export function createReactRefreshTransformer(
       }
 
       // Postamble: register each component and accept HMR
-      let postamble = '\n';
+      let postamble = '\n' + hookKeyCode;
       for (const name of components) {
         postamble +=
           'if (typeof ' + name + ' === "function") {\n' +
           // __HMR_RESET_STATE__: a custom hook in another file changed its hooks (hmr-runtime.ts)
-          '  _s_' + name + '(' + name + ', ' + JSON.stringify(hookSig) + ', window.__HMR_RESET_STATE__ === true);\n' +
+          '  _s_' + name + '(' + name + ', _refreshKey.key, window.__HMR_RESET_STATE__ === true);\n' +
           '  $RefreshReg$(' + name + ', ' + JSON.stringify(name) + ');\n' +
           '}\n';
       }

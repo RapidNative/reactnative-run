@@ -1,6 +1,6 @@
 {
   "name": "browser-metro",
-  "version": "1.5.32",
+  "version": "1.5.33",
   "type": "module",
   "description": "A browser-based JavaScript/TypeScript bundler with HMR support, inspired by Metro. Runs entirely client-side.",
   "main": "dist/index.js",
@@ -44,6 +44,9 @@
     "sucrase": "^3.35.1"
   },
   "devDependencies": {
+    "react": "^19.2.4",
+    "react-refresh": "^0.14.2",
+    "react-test-renderer": "^19.2.4",
     "typescript": "^5.7.0"
   }
 }
