@@ -1203,7 +1203,6 @@ export class IncrementalBundler {
     return internalSubs.some((k) => !(k in this.prefetchedManifest)) ? internalSubs : [];
   }
 
-  /** Incremental rebuild based on file changes */
   /**
    * Modules an earlier rebuild picked up and then failed before its update went out.
    *
@@ -1224,14 +1223,19 @@ export class IncrementalBundler {
    */
   private fullBuildIncomplete = false;
 
+  /** Incremental rebuild based on file changes */
   async rebuild(changes: FileChange[]): Promise<IncrementalBuildResult> {
     if (this.entryFile && this.fullBuildIncomplete) {
       return this.build(this.entryFile);
     }
     const progress: { touched?: Set<string>; rebuilt?: string[] } = {};
+    // What this rebuild carries (it reads `undelivered` before its first await). Only these are
+    // known to have gone out when it succeeds: a rebuild that overlaps this one (a background
+    // nativewind refresh in the cli) can fail meanwhile and add files this one never sent.
+    const owed = [...this.undelivered];
     try {
       const result = await this.rebuildChanges(changes, progress);
-      this.undelivered.clear();
+      for (const id of owed) this.undelivered.delete(id);
       return result;
     } catch (err) {
       for (const id of progress.touched ?? []) this.undelivered.add(id);
@@ -1411,16 +1415,17 @@ export class IncrementalBundler {
     }
 
     // Phase 2: Reprocess each affected file
+    let unreachable: Set<string> | null = null;
     for (const filePath of filesToReprocess) {
       if (!this.fs.exists(filePath)) continue;
-      // A carried file nothing imports any more is on its way out (Phase 4 drops it). Processing
-      // it could only fail the rebuild again, for good if it is the file that was broken.
-      if (
-        carried.has(filePath) &&
-        filePath !== this.entryFile &&
-        this.graph.getDependents(filePath).size === 0
-      ) {
-        continue;
+      // A carried file the entry no longer reaches is on its way out (Phase 4 drops it).
+      // Processing it could only fail the rebuild again, for good if it is the file that was
+      // broken. Reachability, not "has an importer": a broken file whose only importer is itself
+      // cut off still has that importer in the graph. Carried files come after this batch's own,
+      // so the batch's import changes are in the graph by the time this is computed.
+      if (carried.has(filePath) && filePath !== this.entryFile) {
+        unreachable ??= this.graph.findOrphans(this.entryFile);
+        if (unreachable.has(filePath)) continue;
       }
 
       const { localDeps, npmDeps } = this.processFile(filePath);

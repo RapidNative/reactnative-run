@@ -134,3 +134,72 @@ test('after a full build that failed, the next rebuild starts over instead of us
     assert.ok(Object.keys(bundler.moduleMap).includes(id), `${id} is in the bundle`);
   }
 });
+
+test('a broken carried file whose only importer is cut off too does not fail every later rebuild', async () => {
+  const fs = new VirtualFS({});
+  fs.write('/package.json', JSON.stringify({ name: 'app', dependencies: {} }));
+  fs.write('/index.tsx', `import './screen';\nimport './bookings';\n`);
+  fs.write('/screen.tsx', `import { row } from './row';\nexport const screen = row;\n`);
+  fs.write('/row.tsx', `export const row = 'v1';\n`);
+  fs.write('/bookings.tsx', `export const bookings = 'v1';\n`);
+  const bundler = new IncrementalBundler(fs, CONFIG);
+  await bundler.build('/index.tsx');
+
+  // One batch edits the screen and leaves its row half-edited.
+  fs.write('/screen.tsx', `import { row } from './row';\nexport const screen = row + '!';\n`);
+  fs.write('/row.tsx', `export const row = <View><Text>unclosed</View>;\n`);
+  await assert.rejects(
+    bundler.rebuild([
+      { type: 'update', path: '/screen.tsx' },
+      { type: 'update', path: '/row.tsx' },
+    ]),
+  );
+
+  // The app drops the screen; row.tsx stays broken on disk, still imported by the dropped screen.
+  fs.write('/index.tsx', `import './bookings';\n`);
+  const result = await bundler.rebuild([{ type: 'update', path: '/index.tsx' }]);
+  assert.ok(!Object.keys(bundler.moduleMap).includes('/row.tsx'));
+  assert.ok(result.removedModules.includes('/screen.tsx'));
+  fs.write('/bookings.tsx', `export const bookings = 'v2';\n`);
+  const next = await bundler.rebuild([{ type: 'update', path: '/bookings.tsx' }]);
+  assert.ok(next.bundle.includes('v2'));
+});
+
+test('a rebuild that succeeds does not drop what an overlapping rebuild failed to send', async () => {
+  let gate = Promise.resolve();
+  const fakeFetch = async () => {
+    await gate;
+    return new Response('// Bundled\nmodule.exports = {};', { status: 200, headers: { 'content-type': 'application/javascript' } });
+  };
+  const fs = new VirtualFS({});
+  fs.write('/package.json', JSON.stringify({ name: 'app', dependencies: { 'lib-a': '1.0.0' } }));
+  fs.write('/index.tsx', `import './bookings';\nimport './other';\nimport './styles';\n`);
+  fs.write('/bookings.tsx', `export const bookings = 'v1';\n`);
+  fs.write('/other.tsx', `export const other = 'v1';\n`);
+  fs.write('/styles.tsx', `export const styles = 'v1';\n`);
+  const bundler = new IncrementalBundler(fs, { ...CONFIG, server: { packageServerUrl: 'http://fake.test', fetch: fakeFetch } });
+  await bundler.build('/index.tsx');
+
+  // Rebuild 1 starts using a package for the first time and waits on the package server.
+  let releaseSecond;
+  gate = new Promise((r) => { releaseSecond = r; });
+  fs.write('/styles.tsx', `import 'lib-a';\nexport const styles = 'v2';\n`);
+  const first = bundler.rebuild([{ type: 'update', path: '/styles.tsx' }]);
+
+  // Meanwhile rebuild 2 changes a screen and fails on a half-edited file.
+  fs.write('/bookings.tsx', `export const bookings = 'v2 with pay button';\n`);
+  fs.write('/other.tsx', `export const other = <View><Text>unclosed</View>;\n`);
+  await assert.rejects(
+    bundler.rebuild([
+      { type: 'update', path: '/bookings.tsx' },
+      { type: 'update', path: '/other.tsx' },
+    ]),
+  );
+
+  releaseSecond();
+  await first;
+
+  fs.write('/other.tsx', `export const other = 'v2';\n`);
+  const result = await bundler.rebuild([{ type: 'update', path: '/other.tsx' }]);
+  assert.match(result.hmrUpdate.updatedModules['/bookings.tsx'] ?? '', /v2 with pay button/);
+});
