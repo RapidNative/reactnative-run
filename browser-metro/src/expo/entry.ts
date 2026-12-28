@@ -156,16 +156,28 @@ if (!globalThis.__EXPO_ROOT_REGISTERED) {
 `;
 }
 
+/** Whether the project has at least one expo-router route (API routes aside). */
+function hasRoutes(vfs: VirtualFS): boolean {
+  return vfs
+    .list()
+    .some((p) => p.startsWith("/app/") && !isApiRouteFile(p) && ROUTE_EXTS.has(p.split(".").pop() || ""));
+}
+
 /**
  * Resolve the project's entry file, synthesizing the expo-router split entry
  * (/__expo_ctx.js route map + /index.tsx entry) when package.json main is
  * "expo-router/entry". Returns null when no entry can be determined.
+ *
+ * An App.* beside expo-router's routes is an ordinary module, as in Metro: it
+ * only exports a component, so as the entry nothing would register "main".
  */
 export function ensureEntryFile(vfs: VirtualFS): string | null {
-  const entry = vfs.getEntryFile();
-  if (entry) return entry;
-
   const main = vfs.getPackageMain();
+  const entry = vfs.getEntryFile();
+  const plainApp =
+    entry !== null && entry.startsWith("/App.") && main === "expo-router/entry" && hasRoutes(vfs);
+  if (entry && !plainApp) return entry;
+
   if (main === "expo-router/entry") {
     vfs.write("/__expo_ctx.js", buildExpoRouteContext(vfs));
     vfs.write("/index.tsx", buildExpoRouterEntry());

@@ -91,6 +91,32 @@ test('ensureEntryFile prefers an existing entry over synthesis', () => {
   assert.equal(fs.exists('/__expo_ctx.js'), false);
 });
 
+// Metro only runs what package.json main names, so an App.* beside expo-router's
+// routes is a plain module. Taken as the entry it never registers "main", and
+// Expo Go shows "App entry not found".
+for (const name of ['/App.js', '/App.tsx', '/App.jsx', '/App.ts']) {
+  test(`ensureEntryFile ignores ${name} when expo-router is the entry and has routes`, () => {
+    const fs = makeRouterProject({ [name]: 'export default function App() { return null; }\n' });
+    assert.equal(ensureEntryFile(fs), '/index.tsx');
+    assert.match(fs.read('/index.tsx'), /registerRootComponent/);
+    // A second build reuses the synthesized entry.
+    assert.equal(ensureEntryFile(fs), '/index.tsx');
+  });
+}
+
+test('ensureEntryFile still uses App.* when expo-router has no routes, or is not the entry', () => {
+  const noRoutes = new VirtualFS({});
+  noRoutes.write('/package.json', JSON.stringify({ name: 'app', main: 'expo-router/entry' }));
+  noRoutes.write('/App.js', 'export default function App() { return null; }\n');
+  assert.equal(ensureEntryFile(noRoutes), '/App.js');
+
+  const plain = new VirtualFS({});
+  plain.write('/package.json', JSON.stringify({ name: 'app' }));
+  plain.write('/app/index.tsx', 'export default function Home() { return null; }\n');
+  plain.write('/App.js', 'export default function App() { return null; }\n');
+  assert.equal(ensureEntryFile(plain), '/App.js');
+});
+
 test('ensureEntryFile returns null for non-router project with no entry', () => {
   const fs = new VirtualFS({});
   fs.write('/package.json', JSON.stringify({ name: 'app', dependencies: {} }));
